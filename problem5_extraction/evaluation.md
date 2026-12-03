@@ -10,9 +10,8 @@ a real LLM" at the bottom.
 
 - **Run:** 2026-11-30, live FastAPI app (`/tmp/aspirant-venv`), via
   `tools/run_evaluations.py`. Raw JSON: `eval-results/p5-invoices.json`.
-- **Document type:** invoices. 14 sample documents in `sample_docs/`
-  (10 English + 1 Arabic, added 2026-11-30, + 3 consistency probes
-  added 2026-12-02 — see "Improvement round" below).
+- **Document type:** invoices. 11 sample documents in `sample_docs/`
+  (10 English + 1 Arabic, added 2026-11-30 — see "Arabic invoice").
 
 ## Sample set (11 documents)
 
@@ -164,112 +163,6 @@ Missing fields remain honest: 002 buyer, 003 date, 007 total +
 currency all `null` + reason. 009/010 still correctly rejected
 with HTTP 400.
 
-## Improvement round — 2026-12-02: Arabic fallback + consistency checks
-
-Two fixes, both measured live the same day (fallback and LLM
-`gemini-3.5-flash-lite`, 12 LLM calls, no repair retry needed).
-
-### Fix 1 — rule-based Arabic extractor (no-key fallback)
-
-`extraction.py` gained `_rule_based_arabic`: regexes for the Arabic
-labels (فاتورة رقم / التاريخ / البائع / المشتري / العملة / الإجمالي)
-plus item lines (`- <وصف>، الكمية <n>، سعر الوحدة <price>`),
-Arabic-Indic digit normalisation (١٧٥٠٫٠٠ → 1750.00), and DD/MM/YYYY
-→ ISO normalisation. The English fallback is untouched. The total
-pattern is anchored to the start of a line, so "المجموع الفرعي"
-(subtotal) is never mistaken for the total — the same trap as
-English "Subtotal". The fallback mode string now says which language
-it used (`rule-based-fallback-arabic` / `-english`).
-
-### Fix 2 — cheap consistency checks
-
-`schemas.py` gained `Invoice.consistency_warnings` +
-`check_consistency(source_text)`, run on every result from either
-path. It flags, never changes a value:
-
-- **total vs line items:** `total_amount` must equal the sum of the
-  items (tolerance 0.01). Skipped when the total or the items are
-  missing — a null total is already in `missing_fields`, and
-  computing a total from the items would be an invented value — and
-  skipped when the source text mentions tax / subtotal / discount /
-  shipping / VAT (Arabic: ضريبة / المجموع الفرعي / خصم / شحن):
-  invoice-005 legitimately prints Subtotal 900 + Tax 90 = Total 990,
-  so its items (900) do not equal its total (990), and flagging that
-  would be a false positive.
-- **date:** must be a real calendar date in ISO YYYY-MM-DD; a
-  non-ISO string or an impossible date (2026-02-30) is flagged, and
-  the printed value is kept, not silently fixed.
-
-### New sample docs (3, total now 14)
-
-| Doc | What it tests |
-|---|---|
-| invoice-011-inconsistent-total.txt | printed Total 2000.00, items sum 1750.00, no tax lines — the total check must fire |
-| invoice-012-invalid-date.txt | printed Date 2026-02-30, a date that does not exist — the date check must fire |
-| invoice-arabic-002-inconsistent.txt | Arabic version of 011 (الإجمالي 2000.00, items sum 1750.00) — the total check must fire in the no-key fallback too, because the Arabic fallback extracts items |
-
-### Measured results — fallback (no key), 12 parseable docs
-
-| Doc | Scalar | Line items | Warnings |
-|---|---|---|---|
-| 001–008 (original English) | **41/48 — unchanged** | 0/13 (English fallback still extracts no items) | none |
-| invoice-arabic-001 | **6/6 (was 0/6)** | **2/2 (was 0/2)** | none |
-| invoice-arabic-002-inconsistent | 6/6 | 2/2 | ✅ total 2000.00 vs items 1750.00 |
-| invoice-011-inconsistent-total | 6/6 | 0/2 | none — the total check cannot run: the English fallback extracts no line items, so there is nothing to sum against |
-| invoice-012-invalid-date | 6/6 (date extracted faithfully as 2026-02-30) | 0/2 | ✅ date '2026-02-30' is not a real calendar date |
-| **Fallback total** | **65/72** | **4/21** (the 4 Arabic items) | 2 fired, 0 false positives |
-
-### Measured results — LLM (gemini-3.5-flash-lite), 12 parseable docs
-
-| Doc | Scalar | Line items | Warnings |
-|---|---|---|---|
-| 001–008 (original English) | **48/48 — unchanged** | **13/13 — unchanged** | none — including 005 (tax correctly skips the total check) |
-| invoice-arabic-001 | 6/6 | 2/2 | none |
-| invoice-arabic-002-inconsistent | 6/6 | 2/2 | ✅ total 2000.00 vs items 1750.00 |
-| invoice-011-inconsistent-total | 6/6 | 2/2 | ✅ total 2000.00 vs items 1750.00 |
-| invoice-012-invalid-date | 6/6 (LLM returned the printed 2026-02-30 faithfully, did not "fix" it to 2026-02-28) | 2/2 | ✅ date '2026-02-30' is not a real calendar date |
-| **LLM total** | **72/72** | **21/21** | 3 fired, 0 false positives |
-
-### Tests
-
-`pytest -q` in `problem5_extraction/`: **16 passed, 2 skipped
-without a key** (was 9 passed, 1 skipped — 9 new tests: Arabic
-fallback extraction incl. Arabic-Indic digits, invalid-date flag,
-Arabic inconsistent-total flag in fallback, consistent invoices
-accepted, total check skipped when tax is present, direct
-mismatch/missing-value checks, LLM consistency test). With a key,
-the full suite ran **17 passed, 1 failed** — the single failure was
-`test_consistency_llm_flags_inconsistent_total` hitting a Gemini
-**429 Too Many Requests** on its second LLM call (the suite fires
-~15 LLM calls in ~3.5 min through the endpoint tests); the same
-test **passed on a standalone re-run** (1 passed in 25.89 s), so
-the failure is rate limiting, not behaviour — the behaviour it pins
-(011 flagged, 005/001 clean) also passed its first assertions in
-the full run and was verified live in the 12-call measurement above.
-One test-design fix from this round: fallback tests now force
-fallback with a `_no_llm` fixture (monkeypatched
-`llm.available() → False`), so they pass whether or not a key is
-set — before, a with-key run took the LLM path and every
-fallback-mode assertion failed, including the old Arabic test.
-
-### What is still weak
-
-- **English fallback still extracts no line items (0/13)**, so the
-  total check cannot run on an English invoice without a key:
-  invoice-011 is silently accepted in fallback mode and only flagged
-  with the LLM. Fixing that means teaching the English fallback to
-  parse item lines — the same work the Arabic fallback just did.
-- **The total check is tax-aware only by keyword.** It skips the
-  check when the text mentions tax/subtotal/discount/shipping, but
-  it does not parse the tax line and verify subtotal + tax == total.
-  A wrong tax amount would still pass silently.
-- **The date check does not normalise.** A fallback date returned
-  as DD/MM/YYYY (e.g. 006's "25/11/2026" if its label were ever
-  recognised) is flagged as non-ISO rather than converted; only the
-  Arabic fallback normalises to ISO.
-- The repair-retry path is still unexercised in a live run (no
-  invalid LLM output occurred in any run so far).
-
 ## Failure / edge cases
 
 - [x] Missing field → `null` + reason in `missing_fields`, never invented
@@ -324,25 +217,14 @@ Arabic invoice above. `pytest -q`: **28 passed, 1 skipped**
 
 - Rule-based fallback only handles the standard labelled-invoice format;
   unusual layouts need the LLM path (see 004, 006).
-- ~~The rule-based fallback is English-only: an Arabic invoice returns
+- The rule-based fallback is English-only: an Arabic invoice returns
   every field `null` (see "Arabic invoice" above). Only the LLM path
-  reads Arabic.~~ **Fixed 2026-12-02:** the fallback now has an Arabic
-  regex path — Arabic invoice-001 extracts 6/6 + 2/2 without a key
-  (see "Improvement round — 2026-12-02" above). The fallback is still
-  label-dependent: free-form Arabic wording it has not seen will miss.
-- `line_items` are never extracted in the **English** fallback (0/8) —
-  the rule-based function does not parse English item lines at all.
-  The **Arabic** fallback does parse item lines (2/2 on both Arabic
-  docs). Because of this, the total-vs-items consistency check cannot
-  run on an English invoice without a key (011 is silently accepted
-  in fallback mode, flagged only with the LLM).
+  reads Arabic.
+- `line_items` are never extracted in fallback mode (0/8) — the
+  rule-based function does not parse item lines at all.
 - `invoice_date` is only validated as a string here; add strict ISO
   parsing before submitting if time allows (006's "25/11/2026" would
-  also need normalising in the LLM path). **Partly fixed 2026-12-02:**
-  `check_consistency` now flags a non-ISO or impossible date in
-  `consistency_warnings`, and the Arabic fallback normalises
-  DD/MM/YYYY to ISO — but the English fallback still returns
-  DD/MM/YYYY as-is, flagged rather than converted.
+  also need normalising in the LLM path).
 - Scanned/image PDFs have no text layer and are rejected (see
   `problem5_extraction/pdf_loader.py`); OCR is out of scope for this submission.
 

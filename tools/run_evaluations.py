@@ -1,11 +1,8 @@
-"""Reproducible evaluation harness for Problems 1–5.
+"""Reproducible evaluation harness for Problems 1 + 5.
 
-Runs the 10-query golden set (Problem 1), all 10 sample invoices
-(Problem 5), the 5 sample audio files (Problem 2), the 3 agent
-scenarios (Problem 3) and the 4 sample passages (Problem 4) against
-the live app and writes raw JSON to `eval-results/p1-golden-set.json`,
-`eval-results/p5-invoices.json`, `eval-results/p2-audio.json`,
-`eval-results/p3-agent.json` and `eval-results/p4-inclusive.json`.
+Runs the 10-query golden set (Problem 1) and all 10 sample invoices
+(Problem 5) against the live app and writes raw JSON to
+`eval-results/p1-golden-set.json` and `eval-results/p5-invoices.json`.
 
 Usage (from the repo root, venv active):
     python tools/run_evaluations.py
@@ -98,59 +95,6 @@ def run_p5(client: TestClient) -> dict:
     return out
 
 
-def run_p2(client: TestClient) -> dict:
-    samples = ROOT / "problem2_audio" / "sample_audio"
-    out = {}
-    for name in ("meeting-clear.wav", "meeting-noisy.wav",
-                 "meeting-unclear.wav", "meeting-2min.wav",
-                 "silence.wav", "corrupted.wav"):
-        p = samples / name
-        r = client.post("/audio/upload",
-                        files={"file": (p.name, p.read_bytes(), "audio/wav")})
-        try:
-            body = r.json()
-        except Exception:
-            body = {"raw": r.text}
-        out[name] = {"status": r.status_code, "response": body}
-    return out
-
-
-def run_p3(client: TestClient) -> list[dict]:
-    out = []
-
-    def chat(session: str, message: str) -> dict:
-        r = client.post("/agent/chat",
-                        json={"session_id": session, "message": message})
-        return {"status": r.status_code, "response": r.json()}
-
-    out.append({"turn": "scenario1-plan",
-                **chat("eval-s1", "Give me a 3 day study plan for photosynthesis")})
-    out.append({"turn": "scenario1-quiz-on-it",
-                **chat("eval-s1", "Now give me a quiz on it")})
-    out.append({"turn": "scenario2-ambiguous",
-                **chat("eval-s2", "help me study")})
-    out.append({"turn": "scenario2-completion",
-                **chat("eval-s2", "photosynthesis")})
-    out.append({"turn": "scenario3-forced-error",
-                **chat("eval-s3", "Give me a quiz on photosynthesis [force-tool-error]")})
-    return out
-
-
-def run_p4(client: TestClient) -> dict:
-    samples = ROOT / "problem4_inclusive" / "sample_passages"
-    out = {}
-    for p in sorted(samples.glob("*.txt")):
-        text = p.read_text(encoding="utf-8")
-        r = client.post("/learn/simplify",
-                        json={"text": text, "age_group": "7-9"})
-        try:
-            body = r.json()
-        except Exception:
-            body = {"raw": r.text}
-        out[p.name] = {"status": r.status_code, "response": body}
-    return out
-
-
 def main() -> None:
     print(f"LLM available: {llm.available()} (model: {llm.model_name()})")
     print("Mode: " + ("llm" if llm.available() else "FALLBACK (no LLM_API_KEY)"))
@@ -159,12 +103,6 @@ def main() -> None:
     (OUT / "p1-golden-set.json").write_text(json.dumps(p1, indent=2))
     p5 = run_p5(client)
     (OUT / "p5-invoices.json").write_text(json.dumps(p5, indent=2))
-    p2 = run_p2(client)
-    (OUT / "p2-audio.json").write_text(json.dumps(p2, indent=2))
-    p3 = run_p3(client)
-    (OUT / "p3-agent.json").write_text(json.dumps(p3, indent=2))
-    p4 = run_p4(client)
-    (OUT / "p4-inclusive.json").write_text(json.dumps(p4, indent=2))
     print(f"\nProblem 1: {len(p1)} queries -> {OUT / 'p1-golden-set.json'}")
     for q in p1:
         r = q["response"]
@@ -175,24 +113,6 @@ def main() -> None:
         inv = res["response"].get("invoice", {})
         print(f"  {name}: {res['status']} mode={res['response'].get('mode')} "
               f"total={inv.get('total_amount')} missing={inv.get('missing_fields')}")
-    print(f"\nProblem 2: {len(p2)} audio files -> {OUT / 'p2-audio.json'}")
-    for name, res in p2.items():
-        r = res["response"]
-        print(f"  {name}: {res['status']} mode={r.get('mode')} "
-              f"duration={r.get('duration_s')} total_time={r.get('total_time_s')}")
-    print(f"\nProblem 3: {len(p3)} turns -> {OUT / 'p3-agent.json'}")
-    for turn in p3:
-        r = turn["response"]
-        print(f"  {turn['turn']}: {turn['status']} intent={r.get('intent')} "
-              f"tool={r.get('tool')} mode={r.get('mode')}")
-    print(f"\nProblem 4: {len(p4)} passages -> {OUT / 'p4-inclusive.json'}")
-    for name, res in p4.items():
-        r = res["response"]
-        before = (r.get("reading_level_before") or {})
-        after = (r.get("reading_level_after") or {})
-        print(f"  {name}: {res['status']} mode={r.get('mode')} "
-              f"words/sentence {before.get('average_words_per_sentence')} -> "
-              f"{after.get('average_words_per_sentence')}")
 
 
 if __name__ == "__main__":

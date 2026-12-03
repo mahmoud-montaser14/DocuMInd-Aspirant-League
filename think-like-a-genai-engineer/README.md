@@ -13,6 +13,3 @@ abstention policy, resilience, observability), and weighs the
 accuracy/latency/cost trade-offs. It is written around the Problem 1 +
 Problem 5 pipeline, so every proposal maps to a concrete component in
 those two systems.
-
-**Review before submitting** — this draft must be in the candidate's
-own words and reflect his own judgement.

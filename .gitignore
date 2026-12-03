@@ -8,6 +8,3 @@ eval-results/
 __pycache__/
 !.env.example
 uploads/
-job_store/
-voiceprints/
-sessions/

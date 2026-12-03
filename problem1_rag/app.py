@@ -15,7 +15,6 @@ in the response/history and in the generation prompt.
 """
 from __future__ import annotations
 
-import re
 import secrets
 from pathlib import Path
 
@@ -186,18 +185,14 @@ def load_saved_uploads() -> dict:
 # Words/phrases that refer back to the previous turn instead of naming a
 # topic of their own. "second"/"one" are the Q4 markers; "it"/"that"
 # cover the common "what about that?" shape. Arabic equivalents are in
-# STEMMED form (see embeddings._stem_arabic): "الثاني" (the second
-# one) -> ثاني, "الأول" (the first) -> اول, "الجزء" (the part) ->
-# جزء, "الآخر" (the other) -> اخر. tokenize() already removes
-# stopwords, so هذا/ذلك need no entry here.
+# normalised form (see embeddings._normalize_token): "الثاني" (the
+# second one), "الأول" (the first), "الجزء" (the part), "الآخر" (the
+# other). tokenize() already removes stopwords, so هذا/ذلك need no
+# entry here.
 _REFERENCE_WORDS = {
     "second", "first", "other", "another", "that", "it", "this",
     "those", "them", "they", "he", "she", "its", "there", "one",
-    # Arabic forms in STEMMED form (see embeddings._stem_arabic):
-    # "الثاني" -> ثاني, "الأول" -> اول, "الجزء" -> جزء,
-    # "الآخر" -> اخر. tokenize() returns stems, so the unstemmed
-    # forms would never match here.
-    "ثاني", "اول", "جزء", "اخر", "اخري",
+    "الثاني", "الاول", "الجزء", "الاخر", "اخر", "اخري",
 }
 
 
@@ -243,20 +238,6 @@ def _rewrite_follow_up(question: str) -> str:
     previous question, which carries the topic terms retrieval needs.
     Returns the rewritten question; the caller keeps the original for
     the response, history and generation prompt.
-
-    Ambiguous follow-ups (decision 35): when the previous answer
-    covers the referenced part for more than one policy or document,
-    the rewrite must NOT narrow to one of them — it asks about that
-    part in each of them, naming each one, so the answer covers both
-    (the Dec 2 regression: the rewrite picked the Arabic policy's
-    5 days and the 7-day English figure was lost). The Dec 3 live
-    run showed the prompt alone does not hold: the model read "the
-    second one" as the second policy listed in the previous answer
-    and rewrote to "... in arabic-leave-policy.txt?". Two defences:
-    the prompt now names that trap explicitly, and
-    `_rewrite_names_single_policy` deterministically rejects any
-    rewrite that narrows to one policy/document the previous
-    question never named, falling back to the deterministic rewrite.
     """
     prev = _history[-1]
     if llm.available():
@@ -268,14 +249,8 @@ def _rewrite_follow_up(question: str) -> str:
                     "resolve any reference. If the follow-up refers to a "
                     "numbered part of the previous question (for example "
                     "'the second one'), ask specifically about that part of "
-                    "the previous question. A word like 'second', 'first' "
-                    "or 'other' refers to the parts of the previous "
-                    "question — never to the order of policies, documents "
-                    "or figures listed in the previous answer. Never name "
-                    "a single policy or document in the rewritten question; "
-                    "if the part it refers to was answered for more than "
-                    "one policy or document, the rewrite must cover all of "
-                    "them. "
+                    "the previous question — not about any other item that "
+                    "happens to be second in a document. "
                     "Return only the rewritten question, nothing else.")},
                 {"role": "user", "content": (
                     f"Previous question: {prev['question']}\n"
@@ -285,61 +260,10 @@ def _rewrite_follow_up(question: str) -> str:
             # A sane rewrite is one short question; anything else is a
             # model slip — fall through to the deterministic expansion.
             if rewritten and len(rewritten.split()) <= 25 and "?" in rewritten:
-                if _rewrite_names_single_policy(rewritten, prev["question"]):
-                    logger.info(
-                        "follow-up rewrite narrowed to one policy/doc, "
-                        "using deterministic: %r", rewritten)
-                else:
-                    return rewritten
+                return rewritten
         except Exception as exc:  # LLM error: fall back, never fail the ask
             logger.info("follow-up LLM rewrite failed, using deterministic: %s", exc)
     return f"{prev['question']} {question}"
-
-
-# Matches a single-policy qualifier ("in the Arabic Leave Policy",
-# "the English policy") — used by the guard below. A rewrite may
-# only name a policy/document the previous question itself named.
-_POLICY_QUALIFIER = re.compile(r"\b(arabic|english)\b.{0,20}\bpolicy\b", re.IGNORECASE)
-
-
-def _rewrite_names_single_policy(rewrite: str, prev_question: str) -> bool:
-    """True when the rewrite narrows to ONE policy/document that the
-    previous question never named.
-
-    The Dec 2 / Dec 3 Q4 failure mode, twice in a row: the rewrite
-    model resolved "the second one" to the second policy listed in
-    the previous answer ("... in the Arabic Leave Policy?",
-    "... in arabic-leave-policy.txt?") instead of the second part
-    of the previous question. A rewrite is a restatement of the
-    previous question, so naming a policy/document the previous
-    question never named is a model slip by construction — the
-    caller then falls back to the deterministic rewrite, which
-    keeps the question general and lets generation answer for
-    every policy (see the SYSTEM_PROMPT rule in prompts.py).
-
-    Only a SINGLE named policy/document triggers this: a rewrite
-    that names both policies ("in both the English leave policy
-    and the Arabic leave policy") is the desired outcome and
-    passes through.
-    """
-    prev = prev_question.lower()
-    rw = rewrite.lower()
-    # Indexed document filenames named in the rewrite but not in the
-    # previous question — exactly one is a narrowing, two is the
-    # both-policies rewrite.
-    named_docs = {doc["doc_id"].lower() for doc in store.documents()
-                  if doc["doc_id"].lower() in rw
-                  and doc["doc_id"].lower() not in prev}
-    if len(named_docs) == 1:
-        return True
-    # Single-policy qualifiers ("in the Arabic Leave Policy") —
-    # exactly one language named is a narrowing; both is fine.
-    named_policies = {m.group(1).lower()
-                      for m in _POLICY_QUALIFIER.finditer(rw)
-                      if m.group(0).lower() not in prev}
-    if len(named_policies) == 1:
-        return True
-    return False
 
 
 class AskRequest(BaseModel):

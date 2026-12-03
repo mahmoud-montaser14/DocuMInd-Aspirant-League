@@ -1,20 +1,18 @@
 """LLM client: OpenAI-compatible chat completions, temperature 0.
 
 - Timeouts on every call, bounded retries with backoff.
-- Endpoint, model and key are resolved by llm_config.resolve_llm_config
-  (custom LLM_BASE_URL, else OpenAI key, else Gemini defaults).
-- If no key is set, `available()` is False and callers must use
+- Model version pinned via LLM_MODEL (default gpt-4o-mini).
+- If no LLM_API_KEY is set, `available()` is False and callers must use
   their labelled fallback (extractive answer / rule-based extraction)
   instead of inventing an answer.
 """
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
 import httpx
-
-from .llm_config import resolve_llm_config
 
 # Load .env if python-dotenv is installed (it is in requirements.txt).
 # Searches this file's folder and its parents, so a .env at the repo
@@ -34,8 +32,11 @@ if _load_dotenv is not None:
         if _env_file.is_file():
             _load_dotenv(_env_file, override=False)
 
-# Kept for backwards compatibility: the default model when the
-# resolver picks the OpenAI path (custom endpoint or OpenAI key).
+# Placeholder values shipped in .env.example / .env do not count as a
+# real key: with a placeholder the app must stay in fallback mode.
+_PLACEHOLDER_KEYS = {"your_gemini_api_key_here", "your_api_key",
+                     "your_api_key_here"}
+
 DEFAULT_MODEL = "gpt-4o-mini"
 TIMEOUT_S = 30.0
 MAX_RETRIES = 2
@@ -56,12 +57,12 @@ def _throttle() -> None:
 
 
 def available() -> bool:
-    return resolve_llm_config() is not None
+    key = os.environ.get("LLM_API_KEY", "")
+    return bool(key) and key not in _PLACEHOLDER_KEYS
 
 
 def model_name() -> str:
-    config = resolve_llm_config()
-    return config.model if config is not None else DEFAULT_MODEL
+    return os.environ.get("LLM_MODEL", DEFAULT_MODEL)
 
 
 def chat(messages: list[dict], temperature: float = 0.0,
@@ -72,11 +73,10 @@ def chat(messages: list[dict], temperature: float = 0.0,
     the 10-query golden set plus 8 invoice extractions fire ~20 calls
     in under a minute, and Gemini's free tier rate-limits that burst.
     """
-    config = resolve_llm_config()
-    if config is None:
-        raise RuntimeError("No LLM API key is set (LLM_API_KEY or OPENAI_API_KEY).")
-    api_key = config.api_key
-    base_url = config.base_url
+    api_key = os.environ.get("LLM_API_KEY", "")
+    if not api_key or api_key in _PLACEHOLDER_KEYS:
+        raise RuntimeError("LLM_API_KEY is not set.")
+    base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     last_exc: Exception | None = None
     for attempt in range(MAX_RETRIES + 1):
         try:

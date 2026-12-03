@@ -118,109 +118,6 @@ def test_qa_follow_up_detection_does_not_rewrite_standalone():
     assert "10" in body["answer"]
 
 
-def test_follow_up_rewrite_prompt_covers_both_policies(monkeypatch):
-    """Decision 35: an ambiguous follow-up must be answered with BOTH
-    policies, not one. Pins the mechanism with a stubbed LLM (no key
-    needed): the rewrite prompt sent to the model must carry the
-    do-not-pick-one instruction, a both-policies rewrite must retrieve
-    both policy chunks, and the answer must carry both figures."""
-    captured_rewrite_prompts: list[str] = []
-
-    def fake_chat(messages, **kwargs):
-        system = messages[0]["content"]
-        if "Rewrite the follow-up question" in system:
-            captured_rewrite_prompts.append(system)
-            return ("What happens to annual leave days that are not carried "
-                    "over, in both the English leave policy and the Arabic "
-                    "leave policy?")
-        return ("English leave policy: up to 7 days may be carried over, "
-                "the rest are forfeited [leave-policy.txt#c0]. Arabic leave "
-                "policy: up to 5 days may be carried over, the rest are lost "
-                "[arabic-leave-policy.txt#c0].")
-
-    monkeypatch.setattr("problem1_rag.app.llm.available", lambda: True)
-    monkeypatch.setattr("problem1_rag.app.llm.chat", fake_chat)
-
-    files = [("files", (p.name, p.read_bytes(), "text/plain"))
-             for p in sorted(SAMPLES_1.glob("*.txt"))]
-    r = client.post("/qa/upload", files=files)
-    assert r.status_code == 200, r.text
-
-    # Q3 first, so the history's previous answer covers both policies.
-    r = client.post("/qa/ask", json={"question": "What is the maximum annual leave that can be carried over, and what happens to the rest?"})
-    assert r.status_code == 200, r.text
-    assert not r.json()["abstained"]
-
-    r = client.post("/qa/ask", json={"question": "And what about the second one?"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert not body["abstained"], f"follow-up must not abstain: {body}"
-    assert captured_rewrite_prompts, "rewrite must go through the LLM when one is available"
-    assert "never to the order of policies" in captured_rewrite_prompts[0]
-    assert "Never name a single policy or document" in captured_rewrite_prompts[0]
-    assert "must cover all of them" in captured_rewrite_prompts[0]
-    assert body.get("rewritten_question", "").startswith(
-        "What happens to annual leave days that are not carried over")
-    assert "Arabic" in body["rewritten_question"]
-    cited_docs = {c["doc_id"] for c in body["citations"]}
-    assert "leave-policy.txt" in cited_docs
-    assert "arabic-leave-policy.txt" in cited_docs
-    assert "7" in body["answer"] and "5" in body["answer"], body["answer"]
-
-
-def test_system_prompt_ambiguous_follow_up_rule():
-    """Decision 35: the grounding prompt must tell the model to answer
-    for each policy when a follow-up could refer to more than one."""
-    from problem1_rag.prompts import SYSTEM_PROMPT
-    assert "instead of choosing one" in SYSTEM_PROMPT
-    assert "labelled with its source" in SYSTEM_PROMPT
-
-
-def test_follow_up_rewrite_narrowing_to_one_policy_is_rejected(monkeypatch):
-    """Decision 35, guard: the Dec 3 live failure, replayed. The LLM
-    rewrite resolved "the second one" to the second policy listed
-    ("... in arabic-leave-policy.txt?") — the deterministic guard
-    must reject it and fall back to the previous question, which
-    keeps the question general so generation can answer both."""
-    captured_rewrite_prompts: list[str] = []
-
-    def fake_chat(messages, **kwargs):
-        system = messages[0]["content"]
-        if "Rewrite the follow-up question" in system:
-            captured_rewrite_prompts.append(system)
-            return ("What happens to the rest of the annual leave that "
-                    "cannot be carried over in arabic-leave-policy.txt?")
-        return ("English leave policy: up to 7 days may be carried over, "
-                "the rest are forfeited [leave-policy.txt#c0]. Arabic leave "
-                "policy: up to 5 days may be carried over, the rest are lost "
-                "[arabic-leave-policy.txt#c0].")
-
-    monkeypatch.setattr("problem1_rag.app.llm.available", lambda: True)
-    monkeypatch.setattr("problem1_rag.app.llm.chat", fake_chat)
-
-    files = [("files", (p.name, p.read_bytes(), "text/plain"))
-             for p in sorted(SAMPLES_1.glob("*.txt"))]
-    r = client.post("/qa/upload", files=files)
-    assert r.status_code == 200, r.text
-
-    q3 = "What is the maximum annual leave that can be carried over, and what happens to the rest?"
-    r = client.post("/qa/ask", json={"question": q3})
-    assert r.status_code == 200, r.text
-    assert not r.json()["abstained"]
-
-    r = client.post("/qa/ask", json={"question": "And what about the second one?"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert not body["abstained"], f"follow-up must not abstain: {body}"
-    assert captured_rewrite_prompts, "rewrite must go through the LLM when one is available"
-    # The narrowing rewrite is rejected: the reported rewrite is the
-    # deterministic fallback (previous question + follow-up), with no
-    # document filename in it.
-    assert body.get("rewritten_question", "").startswith(q3)
-    assert ".txt" not in body["rewritten_question"]
-    assert "7" in body["answer"] and "5" in body["answer"], body["answer"]
-
-
 def test_upload_saves_file_with_random_prefix():
     """A valid upload is saved to uploads/ as <8-digit-random>_<name>,
     with the same bytes, and the response reports the saved name."""
@@ -439,107 +336,22 @@ def test_arabic_tokenization():
     """Arabic words survive tokenisation, Arabic stopwords are
     removed, Arabic-Indic digits normalise to Western digits, and
     English tokenisation is byte-for-byte unchanged."""
-    # Morphological normalisation (2026-12-02): ال stripped, ون/ين
-    # stripped, أيام -> يوم, ة -> ه then dropped, so the query and
-    # the document meet on the same stems.
     tokens = tokenize("كم عدد أيام الإجازة السنوية التي يحصل عليها الموظفون؟")
-    assert "اجاز" in tokens and "سنوي" in tokens
-    assert "يوم" in tokens
-    assert "موظف" in tokens
+    assert "الاجازه" in tokens and "السنويه" in tokens
+    assert "ايام" in tokens
     for stop in ("كم", "التي"):
         assert stop not in tokens, tokens
     # ؟ must not glue itself to the previous word.
+    assert "الموظفون" in tokens
     assert not any("؟" in t for t in tokens)
     # Arabic-Indic digits: ٢٥ -> 25, so a question written with
     # Eastern digits matches a document written with Western ones.
-    # يوما stems to يوم (tanwin alif stripped).
-    assert tokenize("٢٥ يوما") == ["25", "يوم"]
+    assert tokenize("٢٥ يوما") == ["25", "يوما"]
     # Alef / teh-marbuta normalisation: الإجازة and الاجازه match.
     assert tokenize("الإجازة") == tokenize("الاجازه")
     # English behaviour unchanged.
     assert tokenize("How many days of annual leave do employees get?") == \
         ["many", "days", "annual", "leave", "employees", "get"]
-
-
-def test_arabic_morphology_forms_match():
-    """Different Arabic word forms of the same word tokenise to the
-    same stem — the morphology fix (2026-12-02). Each pair is one
-    word in two forms that used to be different tokens."""
-    pairs = [
-        ("للإجازة", "الإجازة"),      # لل (ل + elided ال) vs ال
-        ("والإجازة", "إجازة"),       # attached و + ال vs bare
-        ("الإجازات", "الإجازة"),     # plural ات vs singular ة
-        ("الموظفون", "الموظفين"),    # plural ون vs ين
-        ("الموظفون", "موظف"),        # plural vs singular
-        ("الأيام", "يوم"),           # broken plural vs singular
-        ("يوما", "يوم"),             # tanwin alif vs singular
-        ("يومان", "يوم"),            # dual ان vs singular
-        ("بحد", "الحد"),             # attached prefix ب vs ال
-        ("للموظفين", "الموظفون"),    # لل vs ال, ين vs ون
-        ("ترحيلها", "ترحيل"),        # possessive ها vs bare
-        ("الباقي", "للباقي"),        # ال vs لل, same stem
-    ]
-    for a, b in pairs:
-        assert tokenize(a) == tokenize(b), (a, b, tokenize(a), tokenize(b))
-    # Attached question word: وماذا is dropped like ماذا.
-    assert tokenize("وماذا") == tokenize("ماذا") == []
-    # Stopwords never leak as stems: التي must not become تي.
-    assert tokenize("التي") == []
-    assert "تي" not in tokenize("والتي ذهبت إلى العمل")
-
-
-def test_arabic_morphology_retrieval():
-    """The two morphology probes that abstained before the fix must
-    now answer end-to-end (fallback): M1 (singular يوم / موظف) and
-    M7 (الأيام / الترحيل with ال) scored 0.106 / 0.000 before the
-    fix — below the 0.12 threshold — and now score 0.764 / 0.496."""
-    r = client.post("/qa/upload", files=[
-        ("files", (ARABIC_SAMPLE.name, ARABIC_SAMPLE.read_bytes(), "text/plain"))])
-    assert r.status_code == 200, r.text
-
-    r = client.post("/qa/ask", json={
-        "question": "كم يوم إجازة سنوية يستحق الموظف؟"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert not body["abstained"], body
-    assert "25" in body["answer"], body["answer"]
-    assert body["best_score"] > 0.5, body
-
-    r = client.post("/qa/ask", json={
-        "question": "ما الذي يحدث للأيام المتبقية بعد الترحيل؟"})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert not body["abstained"], body
-    assert "تفقد" in body["answer"], body["answer"]
-    assert body["best_score"] > 0.12, body
-
-
-def test_english_scores_unchanged_by_morphology():
-    """English retrieval scores are byte-identical after the Arabic
-    morphology fix (stemming only touches tokens with Arabic
-    letters). Scores are the pre-fix values from evaluation.md."""
-    from problem1_rag.chunking import chunk_text as _chunk_text
-    from problem1_rag.embeddings import VectorStore as _VS
-    from problem1_rag.retrieval import retrieve as _retrieve
-    store = _VS()
-    for p in ENGLISH_SAMPLES:
-        for chunk in _chunk_text(p.read_text(encoding="utf-8"), doc_id=p.name):
-            store.add(chunk.id, chunk.doc_id, chunk.text)
-    expected = {
-        "How many days of annual leave do employees get?": ("leave-policy.txt", 0.572),
-        "How long is the assessment duration?": ("assessment-info.txt", 0.339),
-        "What is the maximum annual leave that can be carried over, and what happens to the rest?": ("leave-policy.txt", 0.457),
-        "How much paid time off per year do staff receive?": ("leave-policy.txt", 0.321),
-        "What voltage does the thermostat need?": ("product-manual.txt", 0.263),
-        "What is the company's maternity leave policy?": ("leave-policy.txt", 0.372),
-        "How many days of sick leave are there?": ("hr-update.txt", 0.590),
-        "How many working days in advance must leave be requested?": ("leave-policy.txt", 0.578),
-        "What is the weather in Cairo tomorrow?": ("product-manual.txt", 0.082),
-    }
-    for question, (doc, score) in expected.items():
-        top = _retrieve(store, question, top_k=5)[0]
-        assert top["doc_id"] == doc, (question, top)
-        assert abs(top["combined_score"] - score) < 0.001, (question, top)
 
 
 def test_arabic_qa_factual_and_abstention():
