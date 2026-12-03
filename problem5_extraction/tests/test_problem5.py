@@ -33,6 +33,17 @@ def _clean_uploads():
                 p.unlink()
 
 
+@pytest.fixture
+def _no_llm(monkeypatch):
+    """Force the rule-based fallback even when a key is set, so
+    fallback tests are deterministic whether the suite runs with or
+    without LLM_API_KEY. (Without this, a with-key run takes the LLM
+    path and every fallback-mode assertion fails — the old Arabic
+    fallback test had the same flaw.)"""
+    monkeypatch.setattr("problem5_extraction.llm.available",
+                        lambda: False)
+
+
 def _saved_files():
     return list(UPLOADS_DIR.iterdir()) if UPLOADS_DIR.exists() else []
 
@@ -152,26 +163,51 @@ def test_upload_collision_generates_new_number(monkeypatch):
 
 
 # --- Arabic invoice (2026-11-30) ---------------------------------------
-# The rule-based fallback is English-only regex, so it cannot extract
-# an Arabic invoice at all (every field null). The LLM path reads
-# Arabic. Both facts are pinned here: the fallback limitation is a
-# test, not just a doc note, and the LLM test only runs with a key.
+# The rule-based fallback used to be English-only regex, so it could not
+# extract an Arabic invoice at all (every field null). Since 2026-12-02
+# it has an Arabic regex path (labels فاتورة رقم / التاريخ / البائع /
+# المشتري / العملة / الإجمالي + item lines), so the fallback now reads
+# the Arabic invoice too. The old "cannot extract" test was replaced
+# by the test below; the LLM test still runs with a key.
 ARABIC_INVOICE = SAMPLES_5 / "invoice-arabic-001.txt"
 
 
-def test_arabic_invoice_fallback_cannot_extract():
-    """Without an LLM key the rule-based fallback returns every field
-    null for an Arabic invoice — documented limitation, not a crash
-    and not invented values."""
+def test_arabic_invoice_fallback_extracts(_no_llm):
+    """Without an LLM key the Arabic rule-based fallback now extracts
+    the Arabic invoice fully: 6/6 scalar fields + 2/2 line items,
+    no consistency warnings. Mode is labelled arabic fallback."""
     invoice, mode = extract(ARABIC_INVOICE.read_text(encoding="utf-8"))
-    assert "rule-based-fallback" in mode, mode
-    assert invoice.invoice_number is None
-    assert invoice.invoice_date is None
-    assert invoice.seller_name is None
-    assert invoice.buyer_name is None
-    assert invoice.total_amount is None
-    assert invoice.currency is None
-    assert invoice.line_items == []
+    assert "rule-based-fallback-arabic" in mode, mode
+    assert invoice.invoice_number == "INV-2026-101", invoice
+    assert invoice.invoice_date == "2026-11-20", invoice
+    assert invoice.seller_name == "شركة النيل للتوريدات", invoice
+    assert invoice.buyer_name == "شركة القاهرة للتقنية", invoice
+    assert invoice.total_amount == 1750.00, invoice
+    assert invoice.currency == "EGP", invoice
+    assert len(invoice.line_items) == 2, invoice
+    assert invoice.line_items[0].description == "حامل لابتوب"
+    assert invoice.line_items[0].quantity == 2
+    assert invoice.line_items[0].unit_price == 450.00
+    assert invoice.line_items[1].description == "موزع USB-C"
+    assert invoice.line_items[1].quantity == 1
+    assert invoice.line_items[1].unit_price == 850.00
+    assert invoice.consistency_warnings == [], invoice
+    assert invoice.missing_fields == [], invoice
+
+
+def test_arabic_invoice_fallback_arabic_indic_digits(_no_llm):
+    """Arabic-Indic digits (١٧٥٠٫٠٠) are normalised, so an invoice
+    written with them extracts the same numbers as Western digits."""
+    text = (ARABIC_INVOICE.read_text(encoding="utf-8")
+            .replace("1750.00", "١٧٥٠٫٠٠")
+            .replace("450.00", "٤٥٠٫٠٠")
+            .replace("850.00", "٨٥٠٫٠٠"))
+    invoice, mode = extract(text)
+    assert "rule-based-fallback-arabic" in mode, mode
+    assert invoice.total_amount == 1750.00, invoice
+    assert invoice.line_items[0].unit_price == 450.00, invoice
+    assert invoice.line_items[1].unit_price == 850.00, invoice
+    assert invoice.consistency_warnings == [], invoice
 
 
 @pytest.mark.skipif(not llm.available(),
@@ -189,3 +225,107 @@ def test_arabic_invoice_llm():
     assert invoice.total_amount == 1750.00, invoice
     assert invoice.currency == "EGP", invoice
     assert len(invoice.line_items) == 2, invoice
+
+
+# --- Consistency checks (2026-12-02) ----------------------------------
+# sum(line items) == total and a real ISO date, flagged in
+# consistency_warnings instead of silently accepted. A warning never
+# changes a value.
+from problem5_extraction.schemas import Invoice, LineItem  # noqa: E402
+
+
+def test_consistency_flags_invalid_date(_no_llm):
+    """invoice-012 prints 2026-02-30, a date that does not exist.
+    The value is extracted faithfully (not silently fixed) and the
+    check flags it. Runs without a key (fallback path)."""
+    invoice, _ = extract(
+        (SAMPLES_5 / "invoice-012-invalid-date.txt").read_text())
+    assert invoice.invoice_date == "2026-02-30", invoice
+    assert len(invoice.consistency_warnings) == 1, invoice
+    assert "2026-02-30" in invoice.consistency_warnings[0]
+    assert "not a real calendar date" in invoice.consistency_warnings[0]
+
+
+def test_consistency_flags_inconsistent_total_arabic_fallback(_no_llm):
+    """invoice-arabic-002 prints total 2000.00 but its items sum to
+    1750.00. The Arabic fallback extracts the items, so the check
+    fires even without a key — and the printed total is kept, not
+    overwritten with the computed sum."""
+    invoice, mode = extract(
+        (SAMPLES_5 / "invoice-arabic-002-inconsistent.txt")
+        .read_text(encoding="utf-8"))
+    assert "rule-based-fallback-arabic" in mode, mode
+    assert invoice.total_amount == 2000.00, invoice
+    assert len(invoice.consistency_warnings) == 1, invoice
+    assert "2000.00" in invoice.consistency_warnings[0]
+    assert "1750.00" in invoice.consistency_warnings[0]
+
+
+def test_consistency_accepts_consistent_invoices(_no_llm):
+    """Clean invoices get no warnings: 001 in fallback (no items, so
+    the total check cannot run and is skipped) and the Arabic invoice
+    in fallback (items present, sum matches the total)."""
+    inv1, _ = extract((SAMPLES_5 / "invoice-001-clean.txt").read_text())
+    assert inv1.consistency_warnings == [], inv1
+    inv2, _ = extract(ARABIC_INVOICE.read_text(encoding="utf-8"))
+    assert inv2.consistency_warnings == [], inv2
+
+
+def test_consistency_total_check_skipped_when_tax_present():
+    """invoice-005 is legitimate: Subtotal 900 + Tax 90 = Total 990,
+    so its line items (900) do not equal its total (990). The check
+    must not flag that — it is skipped when the source text mentions
+    tax/subtotal/discount/shipping. Pinned directly on the schema so
+    it runs without a key."""
+    inv = Invoice(total_amount=990.00, line_items=[
+        LineItem(description="Laptop stand", quantity=2, unit_price=450.00)])
+    inv.check_consistency("Subtotal: 900.00\nTax (10%): 90.00\nTotal: 990.00")
+    assert inv.consistency_warnings == [], inv
+
+
+def test_consistency_flags_mismatched_total_direct():
+    """Direct schema check: items summing to 1750 against a printed
+    total of 2000, with no tax words in the text, is flagged."""
+    inv = Invoice(total_amount=2000.00, line_items=[
+        LineItem(description="Laptop stand", quantity=2, unit_price=450.00),
+        LineItem(description="USB-C hub", quantity=1, unit_price=850.00)])
+    inv.check_consistency("Total: 2000.00")
+    assert len(inv.consistency_warnings) == 1, inv
+    assert "does not match sum of line items" in inv.consistency_warnings[0]
+
+
+def test_consistency_skipped_when_total_or_items_missing():
+    """No total (007) or no items means the total check cannot run —
+    skipped, not failed. A null total is already in missing_fields;
+    the check must never compute a total from the items."""
+    inv = Invoice(total_amount=None, line_items=[
+        LineItem(description="Office chair", quantity=1, unit_price=3200.00)])
+    inv.check_consistency("no total printed")
+    assert inv.consistency_warnings == [], inv
+    inv2 = Invoice(total_amount=1750.00, line_items=[])
+    inv2.check_consistency("no items printed")
+    assert inv2.consistency_warnings == [], inv2
+
+
+@pytest.mark.skipif(not llm.available(),
+                    reason="needs LLM_API_KEY (Gemini)")
+def test_consistency_llm_flags_inconsistent_total():
+    """With the LLM, invoice-011 (printed total 2000, items sum 1750,
+    no tax lines) is flagged, while invoice-005 (tax explains the
+    difference) and the clean invoices are accepted with no warnings.
+    3 LLM calls (011, 005, 001)."""
+    inv11, mode = extract(
+        (SAMPLES_5 / "invoice-011-inconsistent-total.txt").read_text())
+    assert mode.startswith("llm"), mode
+    assert inv11.total_amount == 2000.00, inv11
+    assert len(inv11.line_items) == 2, inv11
+    assert len(inv11.consistency_warnings) == 1, inv11
+    assert "does not match sum of line items" in inv11.consistency_warnings[0]
+
+    inv5, _ = extract(
+        (SAMPLES_5 / "invoice-005-ambiguous-total.txt").read_text())
+    assert inv5.total_amount == 990.00, inv5
+    assert inv5.consistency_warnings == [], inv5
+
+    inv1, _ = extract((SAMPLES_5 / "invoice-001-clean.txt").read_text())
+    assert inv1.consistency_warnings == [], inv1

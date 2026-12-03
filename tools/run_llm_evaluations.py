@@ -23,9 +23,10 @@ Without that, httpx raises InvalidURL Invalid port ':1]'.
 Usage (from the repo root):
     /tmp/aspirant-venv/bin/python tools/run_llm_evaluations.py
 
-Outputs: eval-results/p1-golden-set.json and eval-results/p5-invoices.json
-are overwritten with the LLM-mode results; copies are also saved as
-p1-golden-set-llm.json / p5-invoices-llm.json. The previous (fallback)
+Outputs: eval-results/p1-golden-set.json, eval-results/p5-invoices.json,
+eval-results/p2-audio.json, eval-results/p3-agent.json and
+eval-results/p4-inclusive.json are overwritten with the LLM-mode
+results; copies are also saved as *-llm.json. The previous (fallback)
 files are preserved first as *-fallback.json if they exist.
 """
 from __future__ import annotations
@@ -68,12 +69,16 @@ def main() -> None:
 
     _preserve("p1-golden-set.json")
     _preserve("p5-invoices.json")
+    _preserve("p2-audio.json")
+    _preserve("p3-agent.json")
+    _preserve("p4-inclusive.json")
 
     from run_evaluations import main as run_main  # noqa: E402
 
     run_main()
 
-    for name in ("p1-golden-set.json", "p5-invoices.json"):
+    for name in ("p1-golden-set.json", "p5-invoices.json", "p2-audio.json",
+                 "p3-agent.json", "p4-inclusive.json"):
         src = OUT / name
         if src.exists():
             shutil.copyfile(src, OUT / name.replace(".json", "-llm.json"))

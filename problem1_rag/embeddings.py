@@ -75,10 +75,117 @@ def _normalize_token(token: str) -> str:
     return token
 
 
+# Arabic morphological normalisation ("light stemming"), applied to
+# every token — query and document alike, because tokenize() is
+# shared — so different word forms of the same word match:
+#  - definite article ال stripped, with an attached one-letter
+#    prefix in front of it (والاجازه / بالحد / للموظفين -> اجازه /
+#    حد / موظفين); the double-lam لل (preposition ل + elided
+#    article, للإجازة / للباقي) is stripped as a unit; a lone
+#    attached prefix ب/ل/ك is also stripped (بحد -> حد). Prefix
+#    stripping repeats to a fixed point so stacked prefixes
+#    collapse to one stem;
+#  - ة -> ه and ى -> ي unification already happens in
+#    _normalize_token, so اجازه and الإجازة are the same token;
+#  - plural/dual suffixes stripped: ون/ين/ان (موظفون / موظفين /
+#    يومان -> موظف / يوم) and ات with the ة restored (اجازات ->
+#    اجازه, شهادات -> شهاده), plus the tanwin alif (يوما -> يوم);
+#  - a trailing ه is dropped (اجازه -> اجاز, متبقيه -> متبقي) so the
+#    ات-plural and the singular meet on the same stem, and a
+#    trailing ها (ترحيلها -> ترحيل);
+#  - a few broken plurals no suffix rule can reach are mapped
+#    directly (ايام -> يوم, سنوات / سنين -> سنه, شهور / اشهر ->
+#    شهر).
+# Only tokens containing an Arabic letter are stemmed: English
+# tokens and digits pass through untouched, so English retrieval
+# scores are byte-identical. Stopwords are removed BEFORE stemming
+# (see _tokens), so التي / الذي never become the junk stems تي / ذي.
+# Honest limits: broken plurals outside the small map (e.g. كتب ->
+# كتاب) still do not match, possessive suffixes other than ها/ه
+# (اجازتي, ترحيلك) are not stripped, and over-stemming can merge
+# distinct words that share a stem (e.g. بيت -> يت if ب is read as
+# a prefix) — in this corpus that never changes the top chunk, and
+# the English regression test pins the English scores.
+_IRREGULAR_PLURALS = {
+    "ايام": "يوم",
+    "سنوات": "سنه",
+    "سنين": "سنه",
+    "شهور": "شهر",
+    "اشهر": "شهر",
+}
+
+_ATTACHED_PREFIXES = "وفبكل"
+
+
+def _stem_arabic(token: str) -> str:
+    """Light-stem one normalised Arabic token. No-op for tokens
+    without an Arabic letter (English words, digits)."""
+    if not any("\u0621" <= ch <= "\u06d3" for ch in token):
+        return token
+    # Leading و in front of a question/stop word (وماذا -> ماذا):
+    # the remainder is a stopword, so _tokens() drops it.
+    if token.startswith("و") and token[1:] in _ALL_STOPWORDS:
+        return token[1:]
+    if token in _IRREGULAR_PLURALS:
+        token = _IRREGULAR_PLURALS[token]
+    # Prefix stripping, repeated to a fixed point (max 3 rounds) so
+    # stacked prefixes collapse to ONE stem whatever form the word
+    # arrived in: للاجازه -> اجازه, والاجازه -> اجازه, باقي /
+    # الباقي / للباقي -> اقي, بباقي -> اقي. A single pass would leave
+    # للباقي on a different stem from الباقي.
+    for _ in range(3):
+        before = token
+        if token.startswith("لل") and len(token) > 4:
+            token = token[2:]
+        elif (len(token) > 4 and token[0] in _ATTACHED_PREFIXES
+                and token[1:3] == "ال"):
+            token = token[1:]
+        if token.startswith("ال") and len(token) >= 4:
+            token = token[2:]
+        elif (len(token) >= 3 and token[0] in "بلك"
+                and not token.startswith("ال")):
+            token = token[1:]
+        if token == before:
+            break
+    if token in _IRREGULAR_PLURALS:
+        token = _IRREGULAR_PLURALS[token]
+    # Plural / dual suffixes.
+    if token.endswith("ات") and len(token) - 2 >= 3:
+        token = token[:-2] + "ه"  # اجازات -> اجازه
+    elif token.endswith(("ون", "ين", "ان")) and len(token) - 2 >= 3:
+        token = token[:-2]  # موظفون / موظفين / يومان -> موظف / يوم
+    elif token.endswith("ا") and len(token) - 1 >= 3:
+        token = token[:-1]  # يوما -> يوم (tanwin alif)
+    if token in _IRREGULAR_PLURALS:
+        token = _IRREGULAR_PLURALS[token]
+    # Possessive ها, then a trailing ه: ترحيلها -> ترحيل, اجازه ->
+    # اجاز (so the ات-plural above and the singular meet), متبقيه ->
+    # متبقي, سنه -> سن.
+    if token.endswith("ها") and len(token) - 2 >= 3:
+        token = token[:-2]
+    elif token.endswith("ه") and len(token) - 1 >= 3:
+        token = token[:-1]
+    return token
+
+
+# Stopwords in stemmed form (e.g. التي -> تي): checked after
+# stemming so an attached-prefix stopword never leaks as a topic
+# token.
+_STEMMED_STOPWORDS = {_stem_arabic(w) for w in _ALL_STOPWORDS}
+
+
 def _tokens(text: str) -> list[str]:
-    return [t for t in (_normalize_token(tok)
-                        for tok in _TOKEN.findall(text.lower()))
-            if t and t not in _ALL_STOPWORDS]
+    tokens: list[str] = []
+    for raw in _TOKEN.findall(text.lower()):
+        token = _normalize_token(raw)
+        if not token or token in _ALL_STOPWORDS:
+            continue
+        token = _stem_arabic(token)
+        # A stemmed stopword (e.g. والتي -> تي) is still a stopword.
+        if not token or token in _ALL_STOPWORDS or token in _STEMMED_STOPWORDS:
+            continue
+        tokens.append(token)
+    return tokens
 
 
 def tokenize(text: str) -> list[str]:
@@ -115,8 +222,13 @@ def embed(text: str) -> np.ndarray:
 def _openai_embed(text: str) -> np.ndarray:  # pragma: no cover - needs a key
     import httpx
 
-    api_key = os.environ.get("LLM_API_KEY", "")
-    base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    from .llm_config import resolve_llm_config
+
+    config = resolve_llm_config()
+    if config is None:  # pragma: no cover - guarded by embed() callers
+        raise RuntimeError("No LLM API key is set (LLM_API_KEY or OPENAI_API_KEY).")
+    api_key = config.api_key
+    base_url = config.base_url
     model = os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small")
     resp = httpx.post(
         f"{base_url}/embeddings",

@@ -17,6 +17,9 @@ Rules:
   exactly: "I couldn't find this in the uploaded documents." and
   nothing else.
 - If two documents conflict, present both, labelled with their sources.
+- If the question is a follow-up that could refer to more than one
+  policy or document named in the previous answer, answer for each of
+  them, labelled with its source, instead of choosing one.
 - Answer concisely. Do not use knowledge from outside the documents.
 """
 

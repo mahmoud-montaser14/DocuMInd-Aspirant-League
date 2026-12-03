@@ -1,8 +1,16 @@
 """LLM client: OpenAI-compatible chat completions, temperature 0.
 
 - Timeouts on every call, bounded retries with backoff.
-- Model version pinned via LLM_MODEL (default gpt-4o-mini).
-- If no LLM_API_KEY is set, `available()` is False and callers must use
+- Endpoint / model / key are resolved by `resolve_llm_config()`:
+    (a) LLM_BASE_URL set -> that endpoint, LLM_MODEL (default
+        gpt-4o-mini), key LLM_API_KEY or OPENAI_API_KEY;
+    (b) OPENAI_API_KEY set -> https://api.openai.com/v1, LLM_MODEL
+        (default gpt-4o-mini);
+    (c) LLM_API_KEY set -> Gemini defaults, endpoint
+        https://generativelanguage.googleapis.com/v1beta/openai/
+        and model gemini-3.5-flash-lite.
+  So a bare LLM_API_KEY (the documented default) talks to Gemini.
+- If no key is set, `available()` is False and callers must use
   their labelled fallback (extractive answer / rule-based extraction)
   instead of inventing an answer.
 """
@@ -35,9 +43,14 @@ if _load_dotenv is not None:
 # Placeholder values shipped in .env.example / .env do not count as a
 # real key: with a placeholder the app must stay in fallback mode.
 _PLACEHOLDER_KEYS = {"your_gemini_api_key_here", "your_api_key",
-                     "your_api_key_here"}
+                     "your_api_key_here", "your_openai_api_key_here"}
 
-DEFAULT_MODEL = "gpt-4o-mini"
+# Defaults for the three configuration ways (see resolve_llm_config).
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_MODEL = OPENAI_MODEL
 TIMEOUT_S = 30.0
 MAX_RETRIES = 2
 # Minimum seconds between LLM calls. The golden set + invoice run fire
@@ -56,13 +69,58 @@ def _throttle() -> None:
     _last_call_at = time.monotonic()
 
 
+def _real_key(name: str) -> str:
+    """Value of env var `name`, or "" when unset, blank, or a
+    placeholder from .env.example."""
+    key = os.environ.get(name, "")
+    return key if key and key not in _PLACEHOLDER_KEYS else ""
+
+
+def resolve_llm_config() -> dict | None:
+    """Resolve the LLM endpoint / model / key from the environment.
+
+    Resolution order (first match wins):
+      (a) LLM_BASE_URL set -> that OpenAI-compatible endpoint, model
+          LLM_MODEL (default follows the key in use:
+          gemini-3.5-flash-lite for a Gemini key, gpt-4o-mini for an
+          OpenAI key), key LLM_API_KEY if set, else OPENAI_API_KEY.
+      (b) OPENAI_API_KEY set -> OpenAI default endpoint
+          https://api.openai.com/v1, model LLM_MODEL (default
+          gpt-4o-mini).
+      (c) LLM_API_KEY set -> Gemini defaults: endpoint
+          https://generativelanguage.googleapis.com/v1beta/openai/
+          and model gemini-3.5-flash-lite (LLM_MODEL overrides the
+          model).
+    Returns None when no real key is set at all — the caller then
+    stays in its labelled fallback mode.
+    """
+    llm_key = _real_key("LLM_API_KEY")
+    openai_key = _real_key("OPENAI_API_KEY")
+    base_url = os.environ.get("LLM_BASE_URL", "").strip()
+    model = os.environ.get("LLM_MODEL", "").strip()
+    if base_url:
+        key = llm_key or openai_key
+        if not key:
+            return None
+        return {"base_url": base_url.rstrip("/"),
+                "model": model or (GEMINI_MODEL if llm_key else OPENAI_MODEL),
+                "api_key": key}
+    if openai_key:
+        return {"base_url": OPENAI_BASE_URL,
+                "model": model or OPENAI_MODEL, "api_key": openai_key}
+    if llm_key:
+        return {"base_url": GEMINI_BASE_URL,
+                "model": model or GEMINI_MODEL, "api_key": llm_key}
+    return None
+
+
 def available() -> bool:
-    key = os.environ.get("LLM_API_KEY", "")
-    return bool(key) and key not in _PLACEHOLDER_KEYS
+    return resolve_llm_config() is not None
 
 
 def model_name() -> str:
-    return os.environ.get("LLM_MODEL", DEFAULT_MODEL)
+    cfg = resolve_llm_config()
+    return cfg["model"] if cfg else GEMINI_MODEL
 
 
 def chat(messages: list[dict], temperature: float = 0.0,
@@ -73,10 +131,12 @@ def chat(messages: list[dict], temperature: float = 0.0,
     the 10-query golden set plus 8 invoice extractions fire ~20 calls
     in under a minute, and Gemini's free tier rate-limits that burst.
     """
-    api_key = os.environ.get("LLM_API_KEY", "")
-    if not api_key or api_key in _PLACEHOLDER_KEYS:
-        raise RuntimeError("LLM_API_KEY is not set.")
-    base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    cfg = resolve_llm_config()
+    if cfg is None:
+        raise RuntimeError("No LLM API key is set "
+                           "(LLM_API_KEY or OPENAI_API_KEY).")
+    api_key = cfg["api_key"]
+    base_url = cfg["base_url"]
     last_exc: Exception | None = None
     for attempt in range(MAX_RETRIES + 1):
         try:
